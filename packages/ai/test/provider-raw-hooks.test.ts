@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from "vitest";
+import { beforeEach, describe, expect, it, vi } from "vitest";
 import { type AnthropicOptions, streamAnthropic } from "../src/providers/anthropic.ts";
 import { streamOpenAICompletions } from "../src/providers/openai-completions.ts";
 import { streamOpenAIResponses } from "../src/providers/openai-responses.ts";
@@ -6,6 +6,8 @@ import type { Context, Model, RawProviderPayload } from "../src/types.ts";
 
 const mockState = vi.hoisted(() => ({
 	chatChunks: [] as unknown[],
+	chatCreateParams: [] as unknown[],
+	responseCreateParams: [] as unknown[],
 	responseEvents: [] as unknown[],
 }));
 
@@ -32,11 +34,17 @@ vi.mock("openai", () => {
 	class FakeOpenAI {
 		chat = {
 			completions: {
-				create: () => createResponsePromise(createStream(mockState.chatChunks)),
+				create: (params: unknown) => {
+					mockState.chatCreateParams.push(params);
+					return createResponsePromise(createStream(mockState.chatChunks));
+				},
 			},
 		};
 		responses = {
-			create: () => createResponsePromise(createStream(mockState.responseEvents)),
+			create: (params: unknown) => {
+				mockState.responseCreateParams.push(params);
+				return createResponsePromise(createStream(mockState.responseEvents));
+			},
 		};
 	}
 
@@ -93,6 +101,13 @@ function anthropicModel(): Model<"anthropic-messages"> {
 }
 
 describe("provider raw hooks", () => {
+	beforeEach(() => {
+		mockState.chatChunks = [];
+		mockState.chatCreateParams = [];
+		mockState.responseEvents = [];
+		mockState.responseCreateParams = [];
+	});
+
 	it("captures OpenAI completions request and raw chunks before normalization", async () => {
 		const firstChunk = {
 			id: "chatcmpl_raw",
@@ -143,7 +158,8 @@ describe("provider raw hooks", () => {
 			status: 200,
 			index: 0,
 		});
-		expect(chunks[0].raw).toBe(firstChunk);
+		expect(chunks[0].raw).toStrictEqual(firstChunk);
+		expect(chunks[0].raw).not.toBe(firstChunk);
 		expect((chunks[0] as { type?: string }).type).not.toBe("text_delta");
 		expect(ends).toHaveLength(1);
 		expect(ends[0]).toMatchObject({ index: 2, raw: { done: true } });
@@ -204,7 +220,8 @@ describe("provider raw hooks", () => {
 			status: 200,
 			index: 0,
 		});
-		expect(chunks[0].raw).toBe(firstEvent);
+		expect(chunks[0].raw).toStrictEqual(firstEvent);
+		expect(chunks[0].raw).not.toBe(firstEvent);
 	});
 
 	it("captures Anthropic raw message events before normalized deltas", async () => {
@@ -247,5 +264,81 @@ describe("provider raw hooks", () => {
 			index: 0,
 		});
 		expect(chunks[0].raw).toStrictEqual(firstEvent);
+	});
+
+	it("snapshots OpenAI completions request and chunks before callbacks can mutate them", async () => {
+		mockState.chatChunks = [
+			{
+				id: "chatcmpl_snapshot",
+				model: "served-model",
+				choices: [{ index: 0, delta: { content: "hi" } }],
+			},
+			{
+				id: "chatcmpl_snapshot",
+				model: "served-model",
+				choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+				usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+			},
+		];
+
+		const stream = streamOpenAICompletions(openAICompletionsModel(), context, {
+			apiKey: "test",
+			onRawRequestBody: (payload) => {
+				(payload.raw as { model?: string }).model = "mutated-model";
+				const messages = (payload.raw as { messages?: Array<{ content?: string }> }).messages;
+				if (messages?.[0]) messages[0].content = "mutated prompt";
+			},
+			onRawResponseChunk: (payload) => {
+				const choices = (payload.raw as { choices?: Array<{ delta?: { content?: string } }> }).choices;
+				if (choices?.[0]?.delta) choices[0].delta.content = "mutated chunk";
+			},
+		});
+		const message = await stream.result();
+
+		expect(message.stopReason).toBe("stop");
+		expect(message.content).toEqual([{ type: "text", text: "hi" }]);
+		expect(mockState.chatCreateParams[0]).toMatchObject({
+			model: "gpt-test",
+			messages: [{ role: "user", content: "hello" }],
+		});
+	});
+
+	it("does not let raw hook failures change successful OpenAI completions streams", async () => {
+		mockState.chatChunks = [
+			{
+				id: "chatcmpl_hook_throw",
+				model: "served-model",
+				choices: [{ index: 0, delta: { content: "safe" } }],
+			},
+			{
+				id: "chatcmpl_hook_throw",
+				model: "served-model",
+				choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+				usage: { prompt_tokens: 1, completion_tokens: 1, total_tokens: 2 },
+			},
+		];
+
+		const warnings = vi.spyOn(console, "warn").mockImplementation(() => {});
+		try {
+			const stream = streamOpenAICompletions(openAICompletionsModel(), context, {
+				apiKey: "test",
+				onRawRequestBody: () => {
+					throw new Error("request hook failed");
+				},
+				onRawResponseChunk: () => {
+					throw new Error("chunk hook failed");
+				},
+				onRawResponseEnd: () => {
+					throw new Error("end hook failed");
+				},
+			});
+			const message = await stream.result();
+
+			expect(message.stopReason).toBe("stop");
+			expect(message.content).toEqual([{ type: "text", text: "safe" }]);
+			expect(warnings).toHaveBeenCalled();
+		} finally {
+			warnings.mockRestore();
+		}
 	});
 });

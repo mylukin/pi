@@ -11,6 +11,32 @@ export function getProviderRequestId(headers: Record<string, string> | undefined
 	return headers["x-request-id"] ?? headers["request-id"] ?? headers["x-openai-request-id"];
 }
 
+function snapshotRawProviderValue(raw: unknown): unknown {
+	if (raw === null || raw === undefined) return raw;
+	try {
+		return structuredClone(raw);
+	} catch {
+		// SDK stream objects can contain non-cloneable internals; keep a safe JSON snapshot when possible.
+	}
+
+	const seen = new WeakSet<object>();
+	try {
+		return JSON.parse(
+			JSON.stringify(raw, (_key, value) => {
+				if (typeof value === "bigint") return value.toString();
+				if (typeof value === "function" || typeof value === "symbol") return undefined;
+				if (value && typeof value === "object") {
+					if (seen.has(value)) return "[Circular]";
+					seen.add(value);
+				}
+				return value;
+			}),
+		);
+	} catch {
+		return { snapshotError: "Unable to clone raw provider payload" };
+	}
+}
+
 function buildRawProviderPayload<TApi extends Api>(
 	model: Model<TApi>,
 	meta: RawProviderMeta,
@@ -23,11 +49,25 @@ function buildRawProviderPayload<TApi extends Api>(
 		model: model.id,
 		requestId: meta.requestId,
 		status: meta.status,
-		headers: meta.headers,
+		headers: meta.headers ? { ...meta.headers } : undefined,
 		index,
-		raw,
+		raw: snapshotRawProviderValue(raw),
 		timestamp: Date.now(),
 	};
+}
+
+async function safelyEmitRawProviderPayload<TApi extends Api>(
+	hookName: string,
+	callback: ((payload: RawProviderPayload, model: Model<TApi>) => void | Promise<void>) | undefined,
+	payload: RawProviderPayload,
+	model: Model<TApi>,
+): Promise<void> {
+	if (!callback) return;
+	try {
+		await callback(payload, model);
+	} catch (error) {
+		console.warn(`[pi-ai] ${hookName} hook failed`, error);
+	}
 }
 
 export async function emitRawRequestBody<TApi extends Api>(
@@ -35,7 +75,12 @@ export async function emitRawRequestBody<TApi extends Api>(
 	model: Model<TApi>,
 	raw: unknown,
 ): Promise<void> {
-	await options?.onRawRequestBody?.(buildRawProviderPayload(model, {}, 0, raw), model);
+	await safelyEmitRawProviderPayload(
+		"onRawRequestBody",
+		options?.onRawRequestBody,
+		buildRawProviderPayload(model, {}, 0, raw),
+		model,
+	);
 }
 
 export async function emitRawResponseChunk<TApi extends Api>(
@@ -45,7 +90,12 @@ export async function emitRawResponseChunk<TApi extends Api>(
 	index: number,
 	raw: unknown,
 ): Promise<void> {
-	await options?.onRawResponseChunk?.(buildRawProviderPayload(model, meta, index, raw), model);
+	await safelyEmitRawProviderPayload(
+		"onRawResponseChunk",
+		options?.onRawResponseChunk,
+		buildRawProviderPayload(model, meta, index, raw),
+		model,
+	);
 }
 
 export async function emitRawResponseEnd<TApi extends Api>(
@@ -55,7 +105,12 @@ export async function emitRawResponseEnd<TApi extends Api>(
 	index: number,
 	raw: unknown = { done: true },
 ): Promise<void> {
-	await options?.onRawResponseEnd?.(buildRawProviderPayload(model, meta, index, raw), model);
+	await safelyEmitRawProviderPayload(
+		"onRawResponseEnd",
+		options?.onRawResponseEnd,
+		buildRawProviderPayload(model, meta, index, raw),
+		model,
+	);
 }
 
 export function createRawProviderErrorEnvelope(error: unknown): {
